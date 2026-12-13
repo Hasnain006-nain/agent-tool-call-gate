@@ -101,6 +101,12 @@ until then.
   contribute joined evidence. Tail shingle caps went from 32 to 64.
 - Decode work is bounded: inner spans under 8 chars are skipped, spans
   are capped at 16, readings at 96 in `decode_readings`.
+- CI, `CONTRIBUTING.md`, and the README "run the checks" snippet now
+  lint the same directories (issue #2):
+  `ruff check agentgate tests demo mcp_server fuzz integrations`, the
+  union of the scopes CI and `CONTRIBUTING.md` used before, so neither
+  side skips a directory the other checks. `tests/test_ci_workflow.py`
+  pins all three commands to that list.
 
 ### Measured
 

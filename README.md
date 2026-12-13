@@ -250,7 +250,7 @@ Run the checks in the project environment:
 
 ```sh
 .venv/bin/python -m pytest -q -s
-.venv/bin/ruff check agentgate tests
+.venv/bin/ruff check agentgate tests demo mcp_server fuzz integrations
 ```
 
 API reference: [docs/API.md](docs/API.md). Security policy:

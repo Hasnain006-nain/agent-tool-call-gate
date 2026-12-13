@@ -79,7 +79,7 @@ that is expected to allow), keep the expectation and document the limit.
 ## Lint
 
 ```sh
-.venv/bin/python -m ruff check agentgate tests demo mcp_server
+.venv/bin/python -m ruff check agentgate tests demo mcp_server fuzz integrations
 ```
 
 Fix every error the linter reports. Keep imports sorted and unused
