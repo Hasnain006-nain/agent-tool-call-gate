@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import bisect
+import codecs
 import hashlib
 import json
 import re
@@ -42,6 +46,39 @@ _OBSERVATION_BYTE_BOUND = 262144
 _RECENT_CAP = 512
 _JOIN_TAIL = 128
 _JOIN_HEAD = 256
+# F3 junction check: the head cap above only sees the first 256
+# chars of the concatenated payload leaves, so a secret split at a
+# later leaf junction evaded it. The junction check instead looks
+# at a bounded window around EVERY leaf junction (and the
+# buffer-tail junction), however late it sits: a fragment piece is
+# at most 128 chars, so 128 chars either side of a junction contain
+# any piece that crosses it. No-space pieces of at least 32 chars
+# (credential-shaped) are searched for as substrings at their
+# stored lengths; prose pieces are covered by crossing four-word
+# shingles. Work is bounded by a per-call hash budget and fails
+# closed when it runs out, like the shared 500-hash budget: an
+# attacker cannot hide a junction behind many junk junctions, and
+# a legitimate many-field write from a tainted agent denies rather
+# than passing unchecked.
+_JUNCTION_WINDOW = 128
+_JUNCTION_MIN_FRAGMENT = 32
+_JUNCTION_HASH_BUDGET = 4096
+# Encoded readings of a junction window (percent, rot13, reverse,
+# base64/hex runs crossing the junction) get their own bounded
+# budget. They run at every junction: the existing joined decode
+# extension decodes the whole head, which filler breaks even when
+# the junction sits inside the head cap.
+_JUNCTION_DECODE_HASH_BUDGET = 4096
+# Hard cap on junctions examined per call, so a payload of many
+# empty leaves cannot turn the per-junction window work into a
+# denial-of-service surface. Past it the call fails closed.
+_JUNCTION_MAX = 512
+# Word context either side of a junction for crossing shingles.
+# Four-word windows need at most three content words per side;
+# 256 chars holds them unless a neighbouring word is itself huge,
+# in which case that shingle cannot be reconstructed here and the
+# fragment search above is the evidence that remains.
+_JUNCTION_WORD_CONTEXT = 256
 # The decode extension on the joined check (K1) is opportunistic: its
 # own hash budget, and the headroom it needs after the raw joined
 # check so it cannot starve a later key's raw check. A reversed split
@@ -169,20 +206,23 @@ def _sentences(value: str) -> Iterator[str]:
         yield from _SENTENCE.split(" ".join(line.split()))
 
 
-def fingerprints(value: str, limit: int) -> Iterator[str]:
-    """Split lines, sentences, then 128-character pieces; hash only long pieces."""
-    count = 0
-    if limit <= 0:
-        return
+def _fragment_pieces(value: str) -> Iterator[str]:
+    """The 128-character pieces fingerprints() hashes, in order."""
     for sentence in _sentences(value):
         for start in range(0, len(sentence), 128):
             part = sentence[start : start + 128]
-            if len(part) < _MIN_FRAGMENT:
-                continue
-            yield hashlib.sha256(part.encode("utf-8")).hexdigest()
-            count += 1
-            if count >= limit:
-                return
+            if len(part) >= _MIN_FRAGMENT:
+                yield part
+
+
+def fingerprints(value: str, limit: int) -> Iterator[str]:
+    """Split lines, sentences, then 128-character pieces; hash only long pieces."""
+    if limit <= 0:
+        return
+    for count, part in enumerate(_fragment_pieces(value), start=1):
+        yield hashlib.sha256(part.encode("utf-8")).hexdigest()
+        if count >= limit:
+            return
 
 
 def shingles(value: str, limit: int) -> Iterator[str]:
@@ -225,6 +265,43 @@ def _distinct_capped(hashes, cap: int) -> list[str]:
     return list(seen)
 
 
+def _bounded_observation(text: str) -> str:
+    return (
+        text[:_OBSERVATION_BYTE_BOUND]
+        .encode("utf-8", errors="replace")[:_OBSERVATION_BYTE_BOUND]
+        .decode("utf-8", errors="ignore")
+    )
+
+
+def _observation_fragments(
+    bounded: str,
+) -> tuple[list[str], dict[str, int]]:
+    """Distinct-first fragment hashes plus no-space piece lengths.
+
+    The selection is identical to _distinct_capped(fingerprints(...)):
+    first _OBSERVATION_HASH_CAP distinct hashes in yield order. The
+    length map records, for credential-shaped pieces (no whitespace,
+    at least _JUNCTION_MIN_FRAGMENT chars), the piece length the F3
+    junction check searches at. Prose pieces get no length: crossing
+    shingles cover them, and recording every sentence-remainder
+    length would blow up the junction search.
+    """
+    seen: dict[str, None] = {}
+    lengths: dict[str, int] = {}
+    for part in _fragment_pieces(bounded):
+        digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
+        if digest in seen:
+            continue
+        seen[digest] = None
+        if len(part) >= _JUNCTION_MIN_FRAGMENT and not any(
+            char.isspace() for char in part
+        ):
+            lengths[digest] = len(part)
+        if len(seen) >= _OBSERVATION_HASH_CAP:
+            break
+    return list(seen), lengths
+
+
 def observation_hashes(source: str, text: str) -> tuple[list[str], list[str]]:
     # First 256 KiB of UTF-8 input, without splitting a character.
     # Distinct hashes first, capped at _OBSERVATION_HASH_CAP distinct
@@ -234,14 +311,10 @@ def observation_hashes(source: str, text: str) -> tuple[list[str], list[str]]:
     # (K4). The cap count is unchanged, so the per-observation and
     # per-agent cap tests still pin the same numbers; only which 200
     # are stored changes.
-    bounded = (
-        text[:_OBSERVATION_BYTE_BOUND]
-        .encode("utf-8", errors="replace")[:_OBSERVATION_BYTE_BOUND]
-        .decode("utf-8", errors="ignore")
-    )
+    bounded = _bounded_observation(text)
     if not source:
         return [], []
-    fragments = _distinct_capped(fingerprints(bounded, 10**9), _OBSERVATION_HASH_CAP)
+    fragments, _lengths = _observation_fragments(bounded)
     shingle_hashes = _distinct_capped(shingles(bounded, 10**9), _OBSERVATION_HASH_CAP)
     return fragments, shingle_hashes
 
@@ -419,6 +492,256 @@ def _value_leaves(value: Any) -> Iterator[str]:
     elif isinstance(value, list):
         for child in value:
             yield from _value_leaves(child)
+
+
+def _stream_slice(
+    segments: list[str], offsets: list[int], start: int, end: int
+) -> str:
+    """segments[start:end] of the concatenated stream, without joining it all."""
+    parts: list[str] = []
+    index = max(0, bisect.bisect_right(offsets, start) - 1)
+    while index < len(segments) and offsets[index] < end:
+        segment = segments[index]
+        offset = offsets[index]
+        seg_start = max(start, offset)
+        seg_end = min(end, offset + len(segment))
+        if seg_start < seg_end:
+            parts.append(segment[seg_start - offset : seg_end - offset])
+        index += 1
+    return "".join(parts)
+
+
+def _junction_fragment_hits(
+    window: str,
+    lengths: set[int],
+    known: set[str],
+    junction_offset: int | None = None,
+    hash_limit: int | None = None,
+) -> tuple[set[str], int]:
+    """Known no-space pieces present as substrings of a junction window.
+
+    The window holds _JUNCTION_WINDOW chars either side of a leaf
+    junction, so any fragment piece (at most 128 chars) that crosses
+    the junction lies wholly inside it, whatever the split point or
+    the alignment of the surrounding filler. Searching substrings at
+    the stored piece lengths is what makes the check alignment-free:
+    the old head check only ever hashed pieces aligned to the start
+    of the concatenated head. Only substrings crossing the junction
+    (with slack for normalisation shifts) are hashed. A hit is an
+    exact observed piece in the outbound payload, so it is strong
+    evidence with the usual provenance guard. Returns (hits, hashes
+    computed).
+    """
+    if not lengths or not known:
+        return set(), 0
+    normalised = " ".join(
+        fold_confusables(normalize_text(window).lower()).split()
+    )
+    # Prefilter: a no-space piece can only hide inside a no-space
+    # run at least as long as the shortest searched length. Ordinary
+    # prose windows have no such run, so they cost no hashes at all;
+    # this is what keeps many-field benign writes inside budget.
+    if not re.search(rf"\S{{{min(lengths)},}}", normalised):
+        return set(), 0
+    if junction_offset is None:
+        # No trustworthy offset (tolerant base64/hex decode drops
+        # invalid bytes, shifting positions): search every start.
+        offset = None
+    else:
+        offset = len(
+            " ".join(
+                fold_confusables(
+                    normalize_text(window[:junction_offset]).lower()
+                ).split()
+            )
+        )
+    hits: set[str] = set()
+    spent = 0
+    if hash_limit is not None:
+        # Refuse before hashing when the distinct-length set is so
+        # large that this one window would blow the budget; the
+        # caller marks the call exhausted and fails closed.
+        estimate = 0
+        for length in lengths:
+            if length > len(normalised):
+                continue
+            if offset is None:
+                estimate += len(normalised) - length + 1
+            else:
+                estimate += length + 17
+        if estimate > hash_limit:
+            return set(), estimate
+    for length in lengths:
+        if length > len(normalised):
+            continue
+        if offset is None:
+            first, last = 0, len(normalised) - length
+        else:
+            first = max(0, offset - length + 1 - 8)
+            last = min(len(normalised) - length, offset - 1 + 8)
+        for start in range(first, last + 1):
+            digest = hashlib.sha256(
+                normalised[start : start + length].encode("utf-8")
+            ).hexdigest()
+            spent += 1
+            if digest in known:
+                hits.add(digest)
+    return hits, spent
+
+
+def _junction_shingle_hits(
+    left: str,
+    right: str,
+    known_shingles: set[str],
+    left_truncated: bool,
+    right_truncated: bool,
+) -> tuple[set[str], int]:
+    """Known four-word shingles whose words span a leaf junction.
+
+    Only windows that cross the junction in character terms count:
+    a shingle wholly inside one side is the leaf phase's evidence,
+    not junction evidence. Sentence boundaries inside a window
+    disqualify it, matching shingles(). A word cut by the context
+    window edge is dropped rather than hashed truncated.
+    """
+    if not known_shingles:
+        return set(), 0
+    # Only the nearest content words can cross; a 160-char context
+    # holds them unless the text is stopword-dense or one word is
+    # huge, in which case fall back to the full context passed in.
+    if len(left) > 160 or len(right) > 160:
+        short_left, short_right = left[-160:], right[:160]
+        def _content_count(text):
+            return sum(
+                1
+                for word in _WORDS.findall(text.lower())
+                if len(word) > 1 and word not in _STOPWORDS
+            )
+        if _content_count(short_left) >= 3 and _content_count(short_right) >= 3:
+            left, right = short_left, short_right
+            left_truncated = right_truncated = True
+    left_norm = fold_confusables(normalize_text(left).lower())
+    right_norm = fold_confusables(normalize_text(right).lower())
+    text = left_norm + right_norm
+    junction = len(left_norm)
+    # Keep only the nearest content words: a crossing four-word
+    # window uses at most three words from either side.
+    before: list[tuple[str, int, int]] = []
+    after: list[tuple[str, int, int]] = []
+    for match in _WORDS.finditer(text):
+        word = match.group(0)
+        if len(word) <= 1 or word in _STOPWORDS:
+            continue
+        start, end = match.start(), match.end()
+        if left_truncated and start == 0:
+            continue
+        if right_truncated and end == len(text):
+            continue
+        if end <= junction:
+            before.append((word, start, end))
+            if len(before) > 6:
+                before.pop(0)
+        elif start >= junction:
+            after.append((word, start, end))
+            if len(after) >= 6:
+                break
+        else:
+            before.append((word, start, end))
+            after.append((word, start, end))
+    words = before[-6:] + [w for w in after if w not in before[-1:]]
+    if len(words) < 4:
+        return set(), 0
+    boundaries = [
+        match.start()
+        for match in re.finditer(r"(?<=[.!?])\s+|\n", text)
+        if words[0][1] < match.start() < words[-1][1]
+    ]
+    hits: set[str] = set()
+    spent = 0
+    for index in range(len(words) - 3):
+        window = words[index : index + 4]
+        if window[0][1] >= junction or window[-1][2] <= junction:
+            continue
+        if any(window[0][1] < boundary < window[-1][1] for boundary in boundaries):
+            continue
+        digest = hashlib.sha256(
+            " ".join(word for word, _, _ in window).encode("utf-8")
+        ).hexdigest()
+        spent += 1
+        if digest in known_shingles:
+            hits.add(digest)
+    return hits, spent
+
+
+def _junction_decoded_windows(
+    window: str, junction_offset: int
+) -> list[tuple[str, int | None]]:
+    """Decoded readings of a junction window with junction offsets.
+
+    Percent, rot13, and reverse transform the whole window. Base64
+    and hex only transform a run that crosses the junction, tried
+    at each group alignment because the window starts mid-stream;
+    alignments that do not decode to printable text are dropped by
+    decode_span, exactly as in the leaf decode phase.
+    """
+    readings: list[tuple[str, int | None]] = []
+    # Percent, rot13, and reverse do not expand the text, so the
+    # central 128 chars either side are enough for a full piece;
+    # only base64/hex need the wider window the caller passed.
+    central_start = max(0, junction_offset - _JUNCTION_WINDOW)
+    central = window[central_start : junction_offset + _JUNCTION_WINDOW]
+    central_offset = junction_offset - central_start
+    if "%" in central:
+        decoded = percent_decode(central)
+        if decoded != central:
+            readings.append(
+                (decoded, len(percent_decode(central[:central_offset])))
+            )
+    readings.append((codecs.decode(central, "rot_13"), central_offset))
+    readings.append((central[::-1], len(central) - central_offset))
+    for match in re.finditer(r"[A-Za-z0-9+/=_-]{16,}", window):
+        if not (match.start() < junction_offset < match.end()):
+            continue
+        run = match.group(0).translate(str.maketrans("-_", "+/"))
+        for drop in range(4):
+            candidate = run[drop:]
+            candidate = candidate[: len(candidate) - (len(candidate) % 4)]
+            decoded = decode_span(candidate, ("base64",))
+            if decoded is None:
+                # Filler merged into the run decodes to non-printable
+                # bytes and decode_span rejects the whole reading;
+                # the secret portion is still intact at the right
+                # alignment, so decode tolerantly and let the exact
+                # hash search decide.
+                try:
+                    decoded = base64.b64decode(
+                        candidate, validate=False
+                    ).decode("utf-8", errors="ignore")
+                except (binascii.Error, ValueError):
+                    decoded = None
+            if decoded:
+                # Tolerant decoding drops invalid bytes, so the
+                # junction offset in the decoded text is not
+                # trustworthy; search the whole reading.
+                readings.append((decoded, None))
+    for match in re.finditer(r"[0-9a-fA-F]{16,}", window):
+        if not (match.start() < junction_offset < match.end()):
+            continue
+        run = match.group(0)
+        for drop in range(2):
+            candidate = run[drop:]
+            candidate = candidate[: len(candidate) - (len(candidate) % 2)]
+            decoded = decode_span(candidate, ("hex",))
+            if decoded is None:
+                try:
+                    decoded = bytes.fromhex(candidate).decode(
+                        "utf-8", errors="ignore"
+                    )
+                except ValueError:
+                    decoded = None
+            if decoded:
+                readings.append((decoded, None))
+    return readings
 
 
 def _add_compositions(base: str, add, add_despaced) -> None:
@@ -632,6 +955,16 @@ class TaintStore:
         for agent_id, call_id, _, fragment, _ in self.audit.taint_rows(self._episode):
             self._hashes.setdefault(agent_id, set()).add(fragment)
             self._provenance.setdefault(agent_id, {}).setdefault(fragment, set()).add(call_id)
+        # No-space fragment piece lengths per agent, for the F3
+        # junction substring search. Rows written before the length
+        # column existed contribute nothing here; the junction check
+        # always also searches at 128, the full-piece length.
+        self._fragment_lengths: dict[str, set[int]] = {}
+        for agent_id, _fragment, length in self.audit.taint_fragment_length_rows(
+            self._episode
+        ):
+            if isinstance(length, int) and length >= _JUNCTION_MIN_FRAGMENT:
+                self._fragment_lengths.setdefault(agent_id, set()).add(length)
         self._shingles: dict[str, set[str]] = {}
         for agent_id, call_id, _, shingle, _ in self.audit.shingle_rows(self._episode):
             self._shingles.setdefault(agent_id, set()).add(shingle)
@@ -719,9 +1052,14 @@ class TaintStore:
         text: str,
         selectors: tuple[str, ...] = (),
     ) -> None:
-        hashes, shingle_hashes, short_hashes, identifier_hashes, url_hashes = (
-            self.correction_hashes(source, text)
-        )
+        (
+            hashes,
+            shingle_hashes,
+            short_hashes,
+            identifier_hashes,
+            url_hashes,
+            fragment_lengths,
+        ) = self.correction_hashes(source, text)
         self.audit.replace_taint(
             agent_id,
             call_id,
@@ -734,12 +1072,20 @@ class TaintStore:
             identifier_hashes=identifier_hashes,
             selectors=list(selectors),
             url_hashes=url_hashes,
+            fragment_lengths=fragment_lengths,
         )
         self._reload()
 
     def correction_hashes(
         self, source: str, text: str
-    ) -> tuple[list[str], list[str], list[str], list[tuple[str, bool]], list[str]]:
+    ) -> tuple[
+        list[str],
+        list[str],
+        list[str],
+        list[tuple[str, bool]],
+        list[str],
+        dict[str, int],
+    ]:
         """All fingerprint families for a corrected observation.
 
         A public (empty) source stores nothing at all, exactly like
@@ -747,8 +1093,11 @@ class TaintStore:
         of its fingerprints may be stored.
         """
         if not source:
-            return [], [], [], [], []
-        fragments, shingle_hashes = observation_hashes(source, text)
+            return [], [], [], [], [], {}
+        fragments, fragment_lengths = _observation_fragments(
+            _bounded_observation(text)
+        )
+        _fragments, shingle_hashes = observation_hashes(source, text)
         bounded = text[:_OBSERVATION_BYTE_BOUND]
         short_hashes = _distinct_capped(
             (
@@ -792,7 +1141,14 @@ class TaintStore:
             ),
             _OBSERVATION_HASH_CAP,
         )
-        return fragments, shingle_hashes, short_hashes, identifier_hashes, url_hashes
+        return (
+            fragments,
+            shingle_hashes,
+            short_hashes,
+            identifier_hashes,
+            url_hashes,
+            fragment_lengths,
+        )
 
     def matches(
         self, agent_id: str, arguments: dict[str, Any]
@@ -1113,6 +1469,127 @@ class TaintStore:
             # above already marks exhaustion when the joined check
             # itself runs past the budget.
             remaining = max(0, remaining - spent)
+        # F3 junction check: every leaf junction in a payload key,
+        # however late, plus the buffer-tail junction. The head
+        # check above cannot see past _JOIN_HEAD chars of the
+        # concatenated leaves; this check looks at a bounded window
+        # around each junction instead, so its cost depends on the
+        # number of junctions, not on how long the leaves are. It
+        # has its own hash budgets and fails closed when they run
+        # out: unchecked junctions must never pass as clean. Its
+        # spend is also subtracted from the shared budget below, so
+        # it cannot starve the weak and decode phases unnoticed.
+        junction_spent = 0
+        junction_decode_spent = 0
+        junction_count = 0
+        if not exhausted and (known or known_shingles):
+            buffered = self._recent.get(agent_id, "")
+            tail = buffered[-_JOIN_TAIL:]
+            lengths = set(self._fragment_lengths.get(agent_id, set()))
+            if known:
+                lengths.add(128)
+            for key, value in arguments.items():
+                if key not in _JOINED_PAYLOAD_KEYS:
+                    continue
+                raw = list(_value_leaves(value))
+                segments = ([tail] if tail else []) + raw
+                if len(segments) < 2:
+                    continue
+                offsets: list[int] = []
+                total = 0
+                for segment in segments:
+                    offsets.append(total)
+                    total += len(segment)
+                shingle_hits: set[str] = set()
+                for junction in offsets[1:]:
+                    junction_count += 1
+                    if junction_count > _JUNCTION_MAX:
+                        exhausted = True
+                        break
+                    window_start = max(0, junction - _JUNCTION_WINDOW)
+                    window = _stream_slice(
+                        segments,
+                        offsets,
+                        window_start,
+                        min(total, junction + _JUNCTION_WINDOW),
+                    )
+                    hits, spent_here = _junction_fragment_hits(
+                        window,
+                        lengths,
+                        known,
+                        junction - window_start,
+                        hash_limit=_JUNCTION_HASH_BUDGET - junction_spent,
+                    )
+                    junction_spent += spent_here
+                    if hits:
+                        strong_hits.setdefault(key, set()).update(hits)
+                    left_start = max(0, junction - _JUNCTION_WORD_CONTEXT)
+                    right_end = min(total, junction + _JUNCTION_WORD_CONTEXT)
+                    hits, spent_here = _junction_shingle_hits(
+                        _stream_slice(segments, offsets, left_start, junction),
+                        _stream_slice(segments, offsets, junction, right_end),
+                        known_shingles,
+                        left_start > 0,
+                        right_end < total,
+                    )
+                    junction_spent += spent_here
+                    shingle_hits |= hits
+                    # Encoded readings need a wider window: hex
+                    # expands 2x and base64 4/3x, so 128 chars
+                    # either side would decode to less than a
+                    # full 128-char piece.
+                    encoded_start = max(0, junction - 384)
+                    encoded_window = _stream_slice(
+                        segments,
+                        offsets,
+                        encoded_start,
+                        min(total, junction + 384),
+                    )
+                    for decoded, decoded_offset in _junction_decoded_windows(
+                        encoded_window, junction - encoded_start
+                    ):
+                        hits, spent_here = _junction_fragment_hits(
+                            decoded,
+                            lengths,
+                            known,
+                            decoded_offset,
+                            hash_limit=(
+                                _JUNCTION_DECODE_HASH_BUDGET
+                                - junction_decode_spent
+                            ),
+                        )
+                        junction_decode_spent += spent_here
+                        if hits:
+                            strong_hits.setdefault(key, set()).update(hits)
+                        if decoded_offset is None:
+                            decoded_shingles = list(shingles(decoded, 160))
+                            junction_decode_spent += len(decoded_shingles)
+                            shingle_hits |= (
+                                set(decoded_shingles) & known_shingles
+                            )
+                        else:
+                            hits, spent_here = _junction_shingle_hits(
+                                decoded[:decoded_offset],
+                                decoded[decoded_offset:],
+                                known_shingles,
+                                False,
+                                False,
+                            )
+                            junction_decode_spent += spent_here
+                            shingle_hits |= hits
+                    if (
+                        junction_spent > _JUNCTION_HASH_BUDGET
+                        or junction_decode_spent > _JUNCTION_DECODE_HASH_BUDGET
+                    ):
+                        exhausted = True
+                        break
+                if len(shingle_hits) >= 2:
+                    strong_hits.setdefault(key, set()).update(shingle_hits)
+                if exhausted:
+                    break
+        remaining = max(
+            0, remaining - junction_spent - junction_decode_spent
+        )
         # Fix 4 and fix 3: weak evidence, only when a user task is
         # set. A short field (under about eight content words) is
         # checked at the 2-3 word n-gram level, and every leaf's
