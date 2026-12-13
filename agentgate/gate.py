@@ -725,9 +725,14 @@ class Gate:
             or len(reason) > 512
         ):
             raise ValueError("invalid correction actor or reason")
-        fragments, shingles, short_hashes, identifier_hashes, url_hashes = (
-            self._taint.correction_hashes(observation.source, corrected_text)
-        )
+        (
+            fragments,
+            shingles,
+            short_hashes,
+            identifier_hashes,
+            url_hashes,
+            fragment_lengths,
+        ) = self._taint.correction_hashes(observation.source, corrected_text)
         self.audit.correct_taint(
             agent_id=observation.agent,
             audit_agent=observation.audit_agent,
@@ -744,6 +749,7 @@ class Gate:
             short_hashes=short_hashes,
             identifier_hashes=identifier_hashes,
             url_hashes=url_hashes,
+            fragment_lengths=fragment_lengths,
         )
         self._taint._reload()
 

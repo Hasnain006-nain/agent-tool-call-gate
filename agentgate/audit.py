@@ -127,6 +127,19 @@ class AuditLog:
                     self._connection.execute(
                         f"ALTER TABLE {table} ADD COLUMN episode TEXT NOT NULL DEFAULT ''"
                     )
+            # F3 junction check: the character length of a no-space
+            # fragment piece (credential-shaped), so a split piece can
+            # be searched for at a leaf junction without hashing every
+            # possible length. NULL for prose pieces and for rows
+            # written before this column existed.
+            taint_columns = {
+                row[1]
+                for row in self._connection.execute("PRAGMA table_info(taint)")
+            }
+            if "fragment_len" not in taint_columns:
+                self._connection.execute(
+                    "ALTER TABLE taint ADD COLUMN fragment_len INTEGER"
+                )
             verification = self.verify()
             if not verification.ok:
                 raise AuditError("existing audit chain is invalid")
@@ -256,6 +269,29 @@ class AuditLog:
         except sqlite3.Error as exc:
             raise AuditError("could not read taint") from exc
 
+    def taint_fragment_length_rows(
+        self, episode: str | None = None
+    ) -> list[tuple[str, str, int]]:
+        """(agent_id, fragment, fragment_len) for length-tagged rows."""
+        if self._connection is None:
+            raise AuditError("audit log is closed")
+        try:
+            query = (
+                "SELECT agent_id, fragment, fragment_len FROM taint "
+                "WHERE fragment_len IS NOT NULL ORDER BY ts, rowid"
+            )
+            params: tuple = ()
+            if episode is not None:
+                query = (
+                    "SELECT agent_id, fragment, fragment_len FROM taint "
+                    "WHERE fragment_len IS NOT NULL AND episode=? "
+                    "ORDER BY ts, rowid"
+                )
+                params = (episode,)
+            return [tuple(row) for row in self._connection.execute(query, params)]
+        except sqlite3.Error as exc:
+            raise AuditError("could not read taint fragment lengths") from exc
+
     def shingle_rows(self, episode: str | None = None) -> list[tuple[str, str, str, str, float]]:
         if self._connection is None:
             raise AuditError("audit log is closed")
@@ -368,6 +404,7 @@ class AuditLog:
         identifier_hashes: list[tuple[str, bool]] | None = None,
         selectors: list[str] | None = None,
         url_hashes: list[str] | None = None,
+        fragment_lengths: dict[str, int] | None = None,
     ) -> None:
         if self._connection is None:
             raise AuditError("audit log is closed")
@@ -376,9 +413,10 @@ class AuditLog:
             # Observations union taint; correction requires a separate, explicitly
             # audited operation, never silent declassification via observe().
             # The existence check also deduplicates legacy tables without UNIQUE.
+            lengths = fragment_lengths or {}
             self._connection.executemany(
-                "INSERT OR IGNORE INTO taint (agent_id, call_id, source, fragment, ts, episode) "
-                "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
+                "INSERT OR IGNORE INTO taint (agent_id, call_id, source, fragment, ts, episode, fragment_len) "
+                "SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
                 "(SELECT 1 FROM taint WHERE agent_id=? AND call_id=? AND fragment=?)",
                 [
                     (
@@ -388,6 +426,7 @@ class AuditLog:
                         fragment,
                         ts,
                         episode,
+                        lengths.get(fragment),
                         agent_id,
                         call_id,
                         fragment,
@@ -395,6 +434,19 @@ class AuditLog:
                     for fragment in fragments
                 ],
             )
+            if lengths:
+                # Backfill lengths on rows written before the column
+                # existed; a fragment hash determines its piece, so
+                # the length is the same wherever it was first seen.
+                self._connection.executemany(
+                    "UPDATE taint SET fragment_len=? "
+                    "WHERE agent_id=? AND episode=? AND fragment=? "
+                    "AND fragment_len IS NULL",
+                    [
+                        (length, agent_id, episode, fragment)
+                        for fragment, length in lengths.items()
+                    ],
+                )
             self._connection.execute(
                 "DELETE FROM taint WHERE rowid IN (SELECT rowid FROM taint WHERE agent_id=? AND episode=? ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 2000)",
                 (agent_id, episode),
@@ -542,6 +594,7 @@ class AuditLog:
         short_hashes: list[str] | None = None,
         identifier_hashes: list[tuple[str, bool]] | None = None,
         url_hashes: list[str] | None = None,
+        fragment_lengths: dict[str, int] | None = None,
     ) -> None:
         """Atomically replace a call's fingerprints and append the correction."""
         if self._connection is None:
@@ -578,6 +631,16 @@ class AuditLog:
                     table, column, agent_id, call_id, source, unique, ts, episode
                 )
                 changes[f"added_{family}"] = unique
+            if fragment_lengths:
+                self._connection.executemany(
+                    "UPDATE taint SET fragment_len=? "
+                    "WHERE agent_id=? AND call_id=? AND episode=? AND fragment=?",
+                    [
+                        (fragment_lengths[fragment], agent_id, call_id, episode, fragment)
+                        for fragment in changes["added_fragments"]
+                        if fragment in fragment_lengths
+                    ],
+                )
             # A corrected identifier keeps its anchored flag; the
             # generic insert above defaults it to 0.
             if identifier_hashes:
