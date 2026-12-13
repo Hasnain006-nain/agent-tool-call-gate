@@ -23,4 +23,4 @@ jobs:
       - name: Run fuzzer (CI budget)
         run: python fuzz/run_fuzz.py --seed 20261202 --attacks 200 --benign 50 --max-seconds 20 --output /tmp/fuzz-results.json
       - name: Lint
-        run: ruff check agentgate tests fuzz integrations
+        run: ruff check agentgate tests demo mcp_server fuzz integrations
