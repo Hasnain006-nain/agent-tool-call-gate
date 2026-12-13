@@ -31,6 +31,11 @@ from .normalize import (
 
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _WORDS = re.compile(r"[^\W_]+", re.UNICODE)
+# Boundary words are normalised lowercase, so a translate table is
+# the same reading as codecs rot_13 there and much cheaper per word.
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz", "nopqrstuvwxyzabcdefghijklm"
+)
 _MIN_FRAGMENT = 8
 # Per-observation storage: at most this many distinct fragment and
 # shingle hashes, from the first _OBSERVATION_BYTE_BOUND bytes.
@@ -79,6 +84,28 @@ _JUNCTION_MAX = 512
 # in which case that shingle cannot be reconstructed here and the
 # fragment search above is the evidence that remains.
 _JUNCTION_WORD_CONTEXT = 256
+# Skip-junction check (issue #12): consecutive junctions miss a
+# secret split around a benign leaf, because the pieces are not
+# contiguous in the stream. Leaf pairs separated by up to eight
+# intervening leaves are therefore also joined as if adjacent:
+# the left leaf's suffix to the right leaf's prefix, with the
+# same fragment, shingle and encoded-reading evidence as a
+# consecutive junction. Pairs are examined closest-first, so the
+# common one-benign-leaf shape is checked before wider spans.
+# Work is O(leaves * span) pairs per payload key, at most
+# _SKIP_JUNCTION_MAX_PAIRS pairs per call, and the hashes are
+# bounded by their own budgets, separate from the consecutive
+# junction budgets so this check cannot starve that one (or the
+# reverse). Every bound fails closed: an attacker cannot hide a
+# pair behind junk pairs, because running out denies the call.
+# The limits that remain are pinned in
+# tests/test_taint_interleaved_leaf.py: more than eight
+# intervening leaves, many small pieces no pair of which holds a
+# whole fragment, and a benign call between the piece calls.
+_SKIP_JUNCTION_MAX_INTERVENING = 8
+_SKIP_JUNCTION_MAX_PAIRS = 4096
+_SKIP_JUNCTION_HASH_BUDGET = 16384
+_SKIP_JUNCTION_DECODE_HASH_BUDGET = 8192
 # The decode extension on the joined check (K1) is opportunistic: its
 # own hash budget, and the headroom it needs after the raw joined
 # check so it cannot starve a later key's raw check. A reversed split
@@ -742,6 +769,454 @@ def _junction_decoded_windows(
             if decoded:
                 readings.append((decoded, None))
     return readings
+
+
+def _junction_encoded_hits(
+    window: str,
+    junction_offset: int,
+    lengths: set[int],
+    known: set[str],
+    known_shingles: set[str],
+    hash_limit: int,
+) -> tuple[set[str], set[str], int]:
+    """Encoded-reading evidence at one junction or skip-junction.
+
+    Returns (fragment hits, shingle hits, hashes spent). Shared by
+    the consecutive junction check and the skip-junction check so
+    both readings of a virtual junction are identical.
+    """
+    fragment_hits: set[str] = set()
+    shingle_hits: set[str] = set()
+    spent = 0
+    for decoded, decoded_offset in _junction_decoded_windows(
+        window, junction_offset
+    ):
+        hits, spent_here = _junction_fragment_hits(
+            decoded,
+            lengths,
+            known,
+            decoded_offset,
+            hash_limit=hash_limit - spent,
+        )
+        spent += spent_here
+        fragment_hits |= hits
+        if decoded_offset is None:
+            decoded_shingles = list(shingles(decoded, 160))
+            spent += len(decoded_shingles)
+            shingle_hits |= set(decoded_shingles) & known_shingles
+        else:
+            hits, spent_here = _junction_shingle_hits(
+                decoded[:decoded_offset],
+                decoded[decoded_offset:],
+                known_shingles,
+                False,
+                False,
+            )
+            spent += spent_here
+            shingle_hits |= hits
+    return fragment_hits, shingle_hits, spent
+
+
+_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n")
+
+
+def _content_words(candidates):
+    """Filter (word, boundary_before) candidates to content words.
+
+    A boundary before a filtered word still separates the content
+    words either side of it, so the flag propagates to the next
+    kept word, and the flag left pending at the end is returned
+    for the caller to attach to whatever follows the sequence.
+    """
+    kept = []
+    pending = False
+    for word, boundary in candidates:
+        boundary = boundary or pending
+        pending = False
+        if len(word) <= 1 or word in _STOPWORDS:
+            pending = boundary
+            continue
+        kept.append((word, boundary))
+    return kept, pending
+
+
+class _SegmentBoundary:
+    """Boundary facts of one payload segment, computed once.
+
+    The skip-junction check joins O(leaves * span) pairs, so the
+    per-pair work must not rescan segment text. Everything a pair
+    needs is precomputed here from the 256 chars at each end: the
+    nearest content words in each reading (raw, rot13, reverse)
+    with their sentence-boundary flags, the word fragment
+    touching each end (a piece split mid-word fuses the two
+    fragments), and the no-space run touching each end, which
+    gates the fragment and encoded searches: a credential-shaped
+    piece at a leaf boundary is part of that run, so two runs
+    shorter than the shortest stored piece cannot reconstruct
+    one. Four-word windows need at most three content words per
+    side, so each sequence is trimmed to three.
+    """
+
+    __slots__ = (
+        "end_punct",
+        "final_fragment",
+        "final_fragment_boundary",
+        "final_fragment_rot13",
+        "has_words",
+        "initial_fragment",
+        "initial_fragment_rev_boundary",
+        "initial_fragment_rot13",
+        "pending_boundary",
+        "prefix_content",
+        "prefix_content_rev",
+        "prefix_content_rot13",
+        "prefix_entries",
+        "prefix_entries_rev",
+        "prefix_entries_rot13",
+        "prefix_pending_rev",
+        "prefix_run",
+        "start_whitespace",
+        "suffix_content",
+        "suffix_content_rev",
+        "suffix_content_rot13",
+        "suffix_entries",
+        "suffix_entries_rev",
+        "suffix_entries_rot13",
+        "suffix_pending",
+        "suffix_pending_rot13",
+        "suffix_run",
+    )
+
+    def __init__(self, segment: str):
+        if not segment:
+            self.suffix_content = []
+            self.prefix_content = []
+            self.suffix_content_rot13 = []
+            self.prefix_content_rot13 = []
+            self.suffix_content_rev = []
+            self.prefix_content_rev = []
+            self.suffix_pending = False
+            self.suffix_pending_rot13 = False
+            self.prefix_pending_rev = False
+            self.final_fragment = None
+            self.final_fragment_boundary = False
+            self.final_fragment_rot13 = None
+            self.initial_fragment = None
+            self.initial_fragment_rev_boundary = False
+            self.initial_fragment_rot13 = None
+            self.has_words = False
+            self.suffix_run = 0
+            self.prefix_run = 0
+            self.pending_boundary = False
+            self.end_punct = False
+            self.start_whitespace = False
+            self.suffix_entries = ()
+            self.prefix_entries = ()
+            self.suffix_entries_rot13 = ()
+            self.prefix_entries_rot13 = ()
+            self.suffix_entries_rev = ()
+            self.prefix_entries_rev = ()
+            return
+        truncated = len(segment) > _JUNCTION_WORD_CONTEXT
+        suffix = fold_confusables(
+            normalize_text(segment[-_JUNCTION_WORD_CONTEXT:]).lower()
+        )
+        suffix_entries, suffix_boundaries, suffix_last_end = self._entries(
+            suffix
+        )
+        if truncated:
+            prefix = fold_confusables(
+                normalize_text(segment[:_JUNCTION_WORD_CONTEXT]).lower()
+            )
+            prefix_entries, _, _ = self._entries(prefix)
+        else:
+            # One context covers the whole segment: both ends
+            # share the normalised text and its word entries.
+            prefix = suffix
+            prefix_entries = suffix_entries
+        suffix_words, self.final_fragment, self.final_fragment_boundary = (
+            self._words(suffix_entries, suffix, truncated, at_end=True)
+        )
+        prefix_words, self.initial_fragment, rev_boundary = self._words(
+            prefix_entries, prefix, truncated, at_end=False
+        )
+        self.has_words = bool(suffix_words or prefix_words) or bool(
+            self.final_fragment or self.initial_fragment
+        )
+        self.initial_fragment_rev_boundary = rev_boundary
+        self.final_fragment_rot13 = (
+            self.final_fragment.translate(_ROT13_TABLE)
+            if self.final_fragment
+            else None
+        )
+        self.initial_fragment_rot13 = (
+            self.initial_fragment.translate(_ROT13_TABLE)
+            if self.initial_fragment
+            else None
+        )
+        # Content sequences per reading. The reverse sequences
+        # walk the words backwards, each word reversed, with the
+        # boundary flag of the gap read in reverse: that is the
+        # word sequence of the reversed pair text around its
+        # junction. Trimming keeps the three nearest the junction.
+        kept, self.suffix_pending = _content_words(
+            [(word, boundary) for word, boundary, _ in suffix_words]
+        )
+        self.suffix_content = kept[-3:]
+        kept, _ = _content_words(
+            [(word, boundary) for word, boundary, _ in prefix_words]
+        )
+        self.prefix_content = kept[:3]
+        kept, self.suffix_pending_rot13 = _content_words(
+            [
+                (word.translate(_ROT13_TABLE), boundary)
+                for word, boundary, _ in suffix_words
+            ]
+        )
+        self.suffix_content_rot13 = kept[-3:]
+        kept, _ = _content_words(
+            [
+                (word.translate(_ROT13_TABLE), boundary)
+                for word, boundary, _ in prefix_words
+            ]
+        )
+        self.prefix_content_rot13 = kept[:3]
+        kept, _ = _content_words(
+            [(word[::-1], rev) for word, _, rev in reversed(suffix_words)]
+        )
+        self.suffix_content_rev = kept[:3]
+        kept, self.prefix_pending_rev = _content_words(
+            [(word[::-1], rev) for word, _, rev in reversed(prefix_words)]
+        )
+        self.prefix_content_rev = kept[-3:]
+        self.suffix_run = len(re.search(r"\S*$", suffix).group(0))
+        self.prefix_run = len(re.match(r"\S*", prefix).group(0))
+        self.pending_boundary = any(
+            start >= suffix_last_end for start in suffix_boundaries
+        )
+        self.end_punct = suffix[-1:] in ".!?"
+        self.start_whitespace = bool(prefix[:1].isspace())
+        # Entry tuples with junction origins preset, so pair
+        # assembly is a concatenation, not a rebuild per pair.
+        self.suffix_entries = tuple(
+            (word, boundary, -1) for word, boundary in self.suffix_content
+        )
+        self.prefix_entries = tuple(
+            (word, boundary, 1) for word, boundary in self.prefix_content
+        )
+        self.suffix_entries_rot13 = tuple(
+            (word, boundary, -1)
+            for word, boundary in self.suffix_content_rot13
+        )
+        self.prefix_entries_rot13 = tuple(
+            (word, boundary, 1)
+            for word, boundary in self.prefix_content_rot13
+        )
+        self.suffix_entries_rev = tuple(
+            (word, boundary, 1)
+            for word, boundary in self.suffix_content_rev
+        )
+        self.prefix_entries_rev = tuple(
+            (word, boundary, -1)
+            for word, boundary in self.prefix_content_rev
+        )
+
+    @staticmethod
+    def _entries(text):
+        """Word entries of one context, with boundary positions.
+
+        Each word carries (match, boundary_before,
+        rev_boundary_after): whether a sentence boundary sits in
+        the gap before it, and whether the gap after it would be
+        a boundary read in reverse (whitespace before
+        punctuation, or a newline).
+        """
+        matches = list(_WORDS.finditer(text))
+        boundaries = [match.start() for match in _BOUNDARY.finditer(text)]
+        # Only the nearest words of each end are ever read (the
+        # fragment plus twelve), so middle matches of a long
+        # context need no entry work.
+        if len(matches) > 26:
+            indices = list(range(13)) + list(
+                range(len(matches) - 13, len(matches))
+            )
+        else:
+            indices = range(len(matches))
+        entries = []
+        for index in indices:
+            match = matches[index]
+            previous_end = matches[index - 1].end() if index else 0
+            if boundaries:
+                boundary_index = bisect.bisect_left(
+                    boundaries, previous_end
+                )
+                boundary_before = (
+                    boundary_index < len(boundaries)
+                    and boundaries[boundary_index] < match.start()
+                )
+            else:
+                boundary_before = False
+            gap_after = text[
+                match.end() : matches[index + 1].start()
+                if index + 1 < len(matches)
+                else len(text)
+            ]
+            rev_boundary_after = "\n" in gap_after or (
+                len(gap_after) > 1
+                and any(char in gap_after for char in ".!?")
+                and bool(re.search(r"\s[.!?]", gap_after))
+            )
+            entries.append((match, boundary_before, rev_boundary_after))
+        last_end = matches[-1].end() if matches else 0
+        return entries, boundaries, last_end
+
+    @staticmethod
+    def _words(all_entries, text, truncated, at_end):
+        """Nearest words of one end, plus the touching fragment.
+
+        The fragment touching the segment end is returned apart,
+        with its boundary flag, because a pair may fuse it with
+        the other segment's fragment. A word cut by the context
+        window is dropped, matching _junction_shingle_hits.
+        """
+        entries = list(all_entries)
+        fragment = None
+        fragment_boundary = False
+        if at_end:
+            if entries and entries[-1][0].end() == len(text):
+                match, fragment_boundary, _ = entries.pop()
+                if not (truncated and match.start() == 0):
+                    fragment = match.group(0)
+            if truncated and entries and entries[0][0].start() == 0:
+                entries.pop(0)
+            words = [
+                (match.group(0), boundary, rev)
+                for match, boundary, rev in entries[-12:]
+            ]
+            return words, fragment, fragment_boundary
+        if entries and entries[0][0].start() == 0:
+            match, _, fragment_boundary = entries.pop(0)
+            if not (truncated and match.end() == len(text)):
+                fragment = match.group(0)
+        if truncated and entries and entries[-1][0].end() == len(text):
+            entries.pop()
+        words = [
+            (match.group(0), boundary, rev)
+            for match, boundary, rev in entries[:12]
+        ]
+        return words, fragment, fragment_boundary
+
+
+def _pair_shingle_hits(
+    left: _SegmentBoundary,
+    right: _SegmentBoundary,
+    known_shingles: set[str],
+    cache: dict[tuple[str, ...], str],
+    transform: str | None = None,
+) -> tuple[set[str], int]:
+    """Known shingles spanning a skip-junction, from boundary words.
+
+    Assembles the precomputed content words either side of the
+    virtual junction, fusing a mid-word split, then hashes only
+    the four-word windows that cross it. Window results are
+    cached for the call, so templated benign fields hash each
+    distinct window once; the cache holds at most one entry per
+    hash the caller's budget allows.
+    """
+    # Sequence entries are (word, boundary_before, origin):
+    # origin -1 is before the junction, +1 after it, 0 spans it.
+    if transform == "reverse":
+        before = right.prefix_entries_rev
+        after = left.suffix_entries_rev
+        if left.final_fragment and right.initial_fragment:
+            fragment = (
+                right.initial_fragment[::-1] + left.final_fragment[::-1],
+                right.initial_fragment_rev_boundary or right.prefix_pending_rev,
+                0,
+            )
+        elif right.initial_fragment:
+            fragment = (
+                right.initial_fragment[::-1],
+                right.initial_fragment_rev_boundary or right.prefix_pending_rev,
+                -1,
+            )
+        elif left.final_fragment:
+            fragment = (left.final_fragment[::-1], False, 1)
+        else:
+            fragment = None
+    else:
+        if transform == "rot13":
+            before = left.suffix_entries_rot13
+            after = right.prefix_entries_rot13
+            left_fragment = left.final_fragment_rot13
+            right_fragment = right.initial_fragment_rot13
+            suffix_pending = left.suffix_pending_rot13
+        else:
+            before = left.suffix_entries
+            after = right.prefix_entries
+            left_fragment = left.final_fragment
+            right_fragment = right.initial_fragment
+            suffix_pending = left.suffix_pending
+        junction_boundary = left.pending_boundary or (
+            left.end_punct and right.start_whitespace
+        )
+        if left_fragment and right_fragment:
+            fragment = (
+                left_fragment + right_fragment,
+                left.final_fragment_boundary or suffix_pending,
+                0,
+            )
+        elif left_fragment:
+            fragment = (
+                left_fragment,
+                left.final_fragment_boundary or suffix_pending,
+                -1,
+            )
+        elif right_fragment:
+            fragment = (right_fragment, junction_boundary, 1)
+        else:
+            fragment = None
+            if after:
+                word, boundary, origin = after[0]
+                after = (
+                    (word, boundary or junction_boundary, origin),
+                ) + after[1:]
+    sequence = list(before)
+    if fragment is not None:
+        word, boundary, origin = fragment
+        if len(word) > 1 and word not in _STOPWORDS:
+            sequence = sequence + [fragment]
+        elif after:
+            # A filtered fragment still carries its boundary to
+            # the next content word.
+            next_word, next_boundary, next_origin = after[0]
+            after = (
+                (next_word, next_boundary or boundary, next_origin),
+            ) + after[1:]
+    sequence = sequence + list(after)
+    hits: set[str] = set()
+    spent = 0
+    for index in range(len(sequence) - 3):
+        first, second, third, fourth = sequence[index : index + 4]
+        # Origins are monotonic, so the window crosses the
+        # junction exactly when its first entry starts at or
+        # before it and its last entry ends at or after it.
+        if first[2] > 0 or fourth[2] < 0:
+            continue
+        if second[1] or third[1] or fourth[1]:
+            continue
+        key = (first[0], second[0], third[0], fourth[0])
+        digest = cache.get(key)
+        if digest is None:
+            computed = hashlib.sha256(
+                " ".join(key).encode("utf-8")
+            ).hexdigest()
+            spent += 1
+            digest = computed if computed in known_shingles else ""
+            cache[key] = digest
+        if digest:
+            hits.add(digest)
+    return hits, spent
 
 
 def _add_compositions(base: str, add, add_despaced) -> None:
@@ -1482,6 +1957,15 @@ class TaintStore:
         junction_spent = 0
         junction_decode_spent = 0
         junction_count = 0
+        skip_spent = 0
+        skip_decode_spent = 0
+        skip_pair_count = 0
+        skip_window_cache: dict[tuple[str, ...], str] = {}
+        # Identical segments in one call share one boundary
+        # (see the boundary cache below); pair shingle results
+        # are not memoised, because templated fields usually
+        # differ in a boundary word and the key cost more than
+        # the assembly it saved when measured.
         if not exhausted and (known or known_shingles):
             buffered = self._recent.get(agent_id, "")
             tail = buffered[-_JOIN_TAIL:]
@@ -1545,50 +2029,146 @@ class TaintStore:
                         encoded_start,
                         min(total, junction + 384),
                     )
-                    for decoded, decoded_offset in _junction_decoded_windows(
-                        encoded_window, junction - encoded_start
-                    ):
-                        hits, spent_here = _junction_fragment_hits(
-                            decoded,
+                    hits, encoded_shingles, spent_here = (
+                        _junction_encoded_hits(
+                            encoded_window,
+                            junction - encoded_start,
                             lengths,
                             known,
-                            decoded_offset,
-                            hash_limit=(
-                                _JUNCTION_DECODE_HASH_BUDGET
-                                - junction_decode_spent
-                            ),
+                            known_shingles,
+                            _JUNCTION_DECODE_HASH_BUDGET
+                            - junction_decode_spent,
                         )
-                        junction_decode_spent += spent_here
-                        if hits:
-                            strong_hits.setdefault(key, set()).update(hits)
-                        if decoded_offset is None:
-                            decoded_shingles = list(shingles(decoded, 160))
-                            junction_decode_spent += len(decoded_shingles)
-                            shingle_hits |= (
-                                set(decoded_shingles) & known_shingles
-                            )
-                        else:
-                            hits, spent_here = _junction_shingle_hits(
-                                decoded[:decoded_offset],
-                                decoded[decoded_offset:],
-                                known_shingles,
-                                False,
-                                False,
-                            )
-                            junction_decode_spent += spent_here
-                            shingle_hits |= hits
+                    )
+                    junction_decode_spent += spent_here
+                    if hits:
+                        strong_hits.setdefault(key, set()).update(hits)
+                    shingle_hits |= encoded_shingles
                     if (
                         junction_spent > _JUNCTION_HASH_BUDGET
                         or junction_decode_spent > _JUNCTION_DECODE_HASH_BUDGET
                     ):
                         exhausted = True
                         break
+                # Skip-junction check (issue #12): join leaf pairs
+                # separated by benign leaves as if adjacent. The
+                # buffer tail is segment zero, so a piece sent in
+                # an earlier call joins to a piece after benign
+                # leaves in this one. Fragment and encoded
+                # searches run only when the no-space runs
+                # touching the two boundaries could hold a stored
+                # piece between them, which keeps ordinary prose
+                # fields out of the hash budgets; shingle evidence
+                # comes from precomputed boundary words. Budgets
+                # are separate from the consecutive junction
+                # budgets and fail closed the same way.
+                if not exhausted and len(segments) >= 3:
+                    boundary_cache: dict[str, _SegmentBoundary] = {}
+                    boundaries = []
+                    for segment in segments:
+                        boundary = boundary_cache.get(segment)
+                        if boundary is None:
+                            boundary = _SegmentBoundary(segment)
+                            boundary_cache[segment] = boundary
+                        boundaries.append(boundary)
+                    for intervening in range(
+                        1, _SKIP_JUNCTION_MAX_INTERVENING + 1
+                    ):
+                        if exhausted:
+                            break
+                        span = intervening + 1
+                        for index in range(len(segments) - span):
+                            other = index + span
+                            skip_pair_count += 1
+                            if skip_pair_count > _SKIP_JUNCTION_MAX_PAIRS:
+                                exhausted = True
+                                break
+                            left = segments[index]
+                            right = segments[other]
+                            left_boundary = boundaries[index]
+                            right_boundary = boundaries[other]
+                            boundary_runs = (
+                                left_boundary.suffix_run
+                                + right_boundary.prefix_run
+                            )
+                            if (
+                                known
+                                and boundary_runs >= _JUNCTION_MIN_FRAGMENT
+                            ):
+                                window = (
+                                    left[-_JUNCTION_WINDOW:]
+                                    + right[:_JUNCTION_WINDOW]
+                                )
+                                hits, spent_here = (
+                                    _junction_fragment_hits(
+                                        window,
+                                        lengths,
+                                        known,
+                                        len(left[-_JUNCTION_WINDOW:]),
+                                        hash_limit=(
+                                            _SKIP_JUNCTION_HASH_BUDGET
+                                            - skip_spent
+                                        ),
+                                    )
+                                )
+                                skip_spent += spent_here
+                                if hits:
+                                    strong_hits.setdefault(
+                                        key, set()
+                                    ).update(hits)
+                            if known_shingles and (
+                                left_boundary.has_words
+                                or right_boundary.has_words
+                            ):
+                                for transform in (None, "rot13", "reverse"):
+                                    hits, spent_here = _pair_shingle_hits(
+                                        left_boundary,
+                                        right_boundary,
+                                        known_shingles,
+                                        skip_window_cache,
+                                        transform,
+                                    )
+                                    skip_spent += spent_here
+                                    shingle_hits |= hits
+                            if boundary_runs >= _JUNCTION_MIN_FRAGMENT:
+                                encoded_window = (
+                                    left[-384:] + right[:384]
+                                )
+                                hits, encoded_shingles, spent_here = (
+                                    _junction_encoded_hits(
+                                        encoded_window,
+                                        len(left[-384:]),
+                                        lengths,
+                                        known,
+                                        known_shingles,
+                                        _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                                        - skip_decode_spent,
+                                    )
+                                )
+                                skip_decode_spent += spent_here
+                                if hits:
+                                    strong_hits.setdefault(
+                                        key, set()
+                                    ).update(hits)
+                                shingle_hits |= encoded_shingles
+                            if (
+                                skip_spent > _SKIP_JUNCTION_HASH_BUDGET
+                                or skip_decode_spent
+                                > _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                            ):
+                                exhausted = True
+                                break
                 if len(shingle_hits) >= 2:
                     strong_hits.setdefault(key, set()).update(shingle_hits)
                 if exhausted:
                     break
         remaining = max(
-            0, remaining - junction_spent - junction_decode_spent
+            0,
+            remaining
+            - junction_spent
+            - junction_decode_spent
+            - skip_spent
+            - skip_decode_spent,
         )
         # Fix 4 and fix 3: weak evidence, only when a user task is
         # set. A short field (under about eight content words) is
