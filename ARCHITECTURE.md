@@ -268,6 +268,32 @@ line naming a private-key type with a base64 body also denies as a
 credential (`private_key_lone_begin`), without catching certificates
 or public keys.
 
+The junction check examines a bounded window around every leaf
+junction in a payload key, however late it sits, and the
+skip-junction check (issue #12) also joins leaf pairs separated by
+up to eight intervening leaves as if they were adjacent, so a secret
+split around a benign leaf is denied on the same fragment, shingle
+and encoded-reading evidence. The buffer tail is the first segment,
+so a piece sent in an earlier call joins to a piece after benign
+leaves in the current call. Work is bounded: at most 4,096 pairs per
+call, 16,384 raw hashes and 8,192 encoded-reading hashes in budgets
+separate from the consecutive junction budgets, and every bound
+fails closed rather than passing unchecked pairs. Worst case for
+one call when both checks run: at most 512 consecutive junctions
+and 4,096 skip pairs examined, and hash budgets totalling
+4,096 + 4,096 consecutive plus 16,384 + 8,192 skip = 32,768
+hashes; budgets are checked after each junction or pair, so
+spend passes a budget only by that one junction's or pair's
+bounded window work before the call fails closed. Separate
+budgets mean neither check starves the other (issue #17). Fragment and
+encoded searches run only when the no-space runs touching the two
+leaf boundaries could hold a stored piece between them. The limits
+that remain are pinned by tests: more than eight intervening
+leaves, many small pieces no pair of which holds a whole fragment
+or shingle, separately encoded pieces, pieces in different payload
+keys, and a benign call between the piece calls, which buries the
+first piece inside the buffer tail.
+
 ### Normalization
 
 Paths are percent-decoded at most three times, NFKC-normalized and stripped of

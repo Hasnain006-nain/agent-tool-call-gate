@@ -125,6 +125,14 @@ until then.
 
 ### Fixed
 
+- Taint evasion with a benign leaf interleaved between secret pieces
+  (issue #12): leaf pairs separated by up to eight intervening leaves
+  are now joined as if adjacent and checked on the same fragment,
+  shingle and encoded-reading evidence as a consecutive junction,
+  under separate bounded hash budgets that fail closed. The limits
+  that remain (more than eight intervening leaves, many small pieces,
+  separately encoded pieces, a benign call between the piece calls)
+  are pinned in `tests/test_taint_interleaved_leaf.py`.
 - Fifteen findings from an independent external review of the Phase 4
   work (C1-C15, fail-first tests in `tests/test_phase4_review.py`).
   The largest: alphabetic credentials could pass the token-shape

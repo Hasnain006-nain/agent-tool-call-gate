@@ -214,7 +214,11 @@ This is bounded fragment and shingle tracking, not semantic understanding:
 word shingles catch rewording that preserves at least two distinct
 four-content-word runs, but a fully reworded passage, base64, fragments
 under 8 characters, unreported results and data beyond its input and
-fingerprint limits are still missed. Re-observing a call adds fingerprints
+fingerprint limits are still missed. A secret split across leaves of one
+payload, including around up to eight intervening benign leaves, is
+joined and checked at the junction; more intervening leaves, many small
+pieces and a benign call between the piece calls can still evade it.
+Re-observing a call adds fingerprints
 to its existing taint without removing old ones, subject to the eviction cap.
 
 The gate is not thread safe. Use one gate per thread and one writer per database
