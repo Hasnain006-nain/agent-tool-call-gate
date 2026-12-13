@@ -18,4 +18,4 @@ def test_ci_runs_the_fuzzer_on_a_small_budget():
 
 def test_ci_lints_the_fuzzer():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    assert "ruff check agentgate tests fuzz" in workflow
+    assert "ruff check agentgate tests demo mcp_server fuzz integrations" in workflow
